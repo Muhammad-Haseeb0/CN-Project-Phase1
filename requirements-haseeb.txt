@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+pydantic>=2
+python-dotenv
+SQLAlchemy>=2
+psycopg2-binary
