@@ -10,7 +10,8 @@ load_dotenv()
 
 jwt_secret = os.environ["JWT_SECRET_KEY"]
 jwt_algo = "HS256"
-token_expire_mins = 60
+# doc requirement 
+token_expire_mins = 30
 
 # setting up fernet cipher for encrypting phone numbers
 fernet_key = os.environ["FERNET_KEY"].encode()

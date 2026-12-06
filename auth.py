@@ -1,6 +1,8 @@
+import os
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from dotenv import load_dotenv
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, EmailStr, StringConstraints
 from sqlalchemy.orm import Session
@@ -9,6 +11,10 @@ from Schemas import Failure, Success
 from database import get_db
 from models import User
 from security import check_password, create_token, decode_token, hash_password
+
+load_dotenv()
+
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
 
 router = APIRouter(
     prefix="/api/v1/auth",
@@ -34,6 +40,12 @@ class LoginInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     username: str
     password: str
+
+
+class ChangePasswordInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    old_password: str
+    new_password: PasswordStr
 
 
 class UserOut(BaseModel):
@@ -76,34 +88,76 @@ def register_user(payload: RegisterInput, db: Session = Depends(get_db)):
     ))
 
 
-# login endpoint returning jwt token
+# login endpoint setting HttpOnly cookie + returning user info
 @router.post("/login", response_model=Success[TokenOut])
-def login_user(payload: LoginInput, db: Session = Depends(get_db)):
+def login_user(payload: LoginInput, response: Response, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.username == payload.username).first()
     if not user or not check_password(payload.password, user.password_hash):
         raise HTTPException(401, "Invalid username or password")
 
     token = create_token(user.id, user.role)
+    response.set_cookie(
+        key="token",
+        value=token,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="strict",
+        max_age=1800,
+    )
     return Success(data=TokenOut(
         access_token=token,
         user=UserOut(id=user.id, username=user.username, email=user.email, role=user.role),
     ))
 
 
-# dependency to get logged-in user from bearer token (used by Bugs.py)
+# dependency to read jwt from HttpOnly cookie (or Bearer header fallback)
 def get_current_user(
+    token: str | None = Cookie(default=None),
     creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ) -> User:
-    if creds is None:
-        raise HTTPException(401, "Authentication token missing", headers={"WWW-Authenticate": "Bearer"})
+    raw_token = token or (creds.credentials if creds else None)
+    if not raw_token:
+        raise HTTPException(401, "Not authenticated")
 
-    data = decode_token(creds.credentials)
+    data = decode_token(raw_token)
     if not data or "sub" not in data:
-        raise HTTPException(401, "Invalid or expired token", headers={"WWW-Authenticate": "Bearer"})
+        raise HTTPException(401, "Invalid or expired token")
 
     user = db.get(User, int(data["sub"]))
     if not user:
-        raise HTTPException(401, "User not found", headers={"WWW-Authenticate": "Bearer"})
-
+        raise HTTPException(401, "User not found")
     return user
+
+
+# current logged-in user and role
+@router.get("/me", response_model=Success[UserOut])
+def get_me(user: User = Depends(get_current_user)):
+    return Success(data=UserOut(
+        id=user.id,
+        username=user.username,
+        email=user.email,
+        role=user.role,
+    ))
+
+
+# logout endpoint clearing cookie
+@router.post("/logout", response_model=Success[dict[str, str]])
+def logout_user(response: Response):
+    response.delete_cookie(key="token", httponly=True, secure=COOKIE_SECURE, samesite="strict")
+    return Success(data={"message": "Logged out successfully"})
+
+
+# change password for logged-in user
+@router.post("/change-password", response_model=Success[dict[str, str]])
+def change_password(
+    payload: ChangePasswordInput,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not check_password(payload.old_password, user.password_hash):
+        raise HTTPException(400, "Old password is incorrect")
+
+    user.password_hash = hash_password(payload.new_password)
+    db.commit()
+    return Success(data={"message": "Password updated successfully"})
